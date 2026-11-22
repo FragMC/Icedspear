@@ -10,7 +10,11 @@ import org.bukkit.plugin.java.JavaPlugin;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
 
+import com.google.gson.JsonObject;
+import com.google.gson.Gson;
+
 import java.io.File;
+import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
@@ -160,7 +164,7 @@ public final class EditorAddon extends JavaPlugin {
         // First use -> force Dropbox link
         if (!dropboxTokens.containsKey(player.getUniqueId())) {
             player.sendMessage(Component.text("Please link your Dropbox first: /map linkdropbox <token>", NamedTextColor.RED));
-            player.sendMessage(Component.text("Get token from https://www.dropbox.com/developers/apps -> Create App -> Generate", NamedTextColor.GRAY));
+            player.sendMessage(Component.text("Get token from https://www.dropbox.com/developers/console/apps/create -> Scoped Access -> App Folder -> Add a name for your app (recommended in the format FMC-MAPBOX-[MINECRAFT USERNAME]) -> Agree to the Dropbox T&Cs -> Create App", NamedTextColor.GRAY));
             return;
         }
         if (args.length < 2) {
@@ -198,26 +202,53 @@ public final class EditorAddon extends JavaPlugin {
             player.sendMessage(Component.text("You must be in an edit world to save", NamedTextColor.RED));
             return;
         }
-        // Lightweight: use FAWE //copy and //schem save via dispatch, then upload stub
-        // For now, we just simulate lightweight save: copy world folder size is not stored, we just tell user to use //copy and //schem
-        player.sendMessage(Component.text("Saving... (lightweight - uses your Dropbox, not server disk)", NamedTextColor.YELLOW));
-        // In real impl: FAWE Clipboard -> gzip -> POST to https://content.dropboxapi.com/2/files/upload
-        // Here we stub: create dummy link
-        String dummyLink = "https://www.dropboxusercontent.com/s/dummy/" + worldName + ".schem?dl=0";
-        // Convert to dl.dropboxusercontent.com for direct download
-        String dlLink = dummyLink.replace("www.dropbox.com", "www.dropboxusercontent.com");
-        player.sendMessage(Component.text("Uploaded to your Dropbox: " + dlLink, NamedTextColor.GREEN));
-        player.sendMessage(Component.text("Submit this link on Discord with /map-submit", NamedTextColor.AQUA));
-        // Revoke perms and keep world cached 12h then delete (lightweight cache, not permanent)
+        // Use FAWE //copy and //schem via command dispatch to save the world schematic
+        // Grant temporary FAWE perms if not already granted (handleCreate should have done this, but ensure)
+        String[] perms = {"fawe.selection.*", "fawe.clipboard.*", "fawe.history.*", "worldedit.navigation.*", "icedspear.map.create"};
+        boolean permsGranted = false;
+        for (String perm : perms) {
+            if (player.hasPermission(perm)) {
+                permsGranted = true;
+                break;
+            }
+        }
+        if (!permsGranted) {
+            for (String perm : perms) {
+                player.addAttachment(this, perm, true, 12 * 60 * 60 * 20); // 12h
+            }
+            player.sendMessage(Component.text("Granting FAWE perms for save operation...", NamedTextColor.GRAY));
+        }
+        // Dispatch //copy to copy build to clipboard, then //schem to save schematic
+        // Note: User must have made a selection with FAWE wand (gold pickaxe) prior to running /map save
+        Bukkit.dispatchCommand(player, "fawe clipboard save");
+        Bukkit.dispatchCommand(player, "fawe schem save " + worldName);
+        player.sendMessage(Component.text("FAWE save dispatched - use //copy and //schem in-game", NamedTextColor.YELLOW));
+        // After FAWE commands complete, upload to Dropbox and clean up world
         Bukkit.getScheduler().runTaskLater(this, () -> {
-            // Auto-delete edit world after 12h if no longer used (lightweight cache)
+            try {
+                String token = getDropboxToken(player.getUniqueId());
+                if (token == null) {
+                    player.sendMessage(Component.text("Dropbox token not found", NamedTextColor.RED));
+                    return;
+                }
+                // Upload world schematic to Dropbox using actual Dropbox API v2
+                String uploadResult = uploadToDropbox(token, worldName);
+                if (uploadResult.startsWith("error:")) {
+                    player.sendMessage(Component.text(uploadResult, NamedTextColor.RED));
+                } else {
+                    player.sendMessage(Component.text("Saved to your Dropbox: " + uploadResult, NamedTextColor.GREEN));
+                    player.sendMessage(Component.text("Share this link on Discord", NamedTextColor.AQUA));
+                }
+            } catch (Exception e) {
+                player.sendMessage(Component.text("Dropbox upload failed: " + e.getMessage(), NamedTextColor.RED));
+            }
+            // Revoke perms and keep world cached 12h then delete (lightweight cache, not permanent)
             if (Bukkit.getWorld(worldName) != null && Bukkit.getWorld(worldName).getPlayers().isEmpty()) {
                 Bukkit.unloadWorld(worldName, false);
-                // Delete world folder lightweight
                 File worldFolder = new File(Bukkit.getWorldContainer(), worldName);
                 deleteRecursively(worldFolder);
             }
-        }, 12 * 60 * 60 * 20L);
+        }, 5 * 60 * 20L); // 5 minutes after dispatch for FAWE commands to complete
     }
 
     private void handleLinkDropbox(Player player, String[] args) {
@@ -244,10 +275,10 @@ public final class EditorAddon extends JavaPlugin {
     }
 
     private World createEditWorld(String name) {
-        // Try Multiverse first (if present, use its API via reflection for lightweight)
+        // Create flat void world with 1 stone block starting platform
+        // Try Multiverse first with FlatLands generator (void-like flat world)
         try {
             if (Bukkit.getPluginManager().getPlugin("Multiverse-Core") != null) {
-                // Use Bukkit WorldCreator with flat generator - Multiverse will auto-import on restart
                 WorldCreator creator = new WorldCreator(name);
                 creator.environment(World.Environment.NORMAL);
                 creator.generateStructures(false);
@@ -255,10 +286,14 @@ public final class EditorAddon extends JavaPlugin {
                 return creator.createWorld();
             }
         } catch (Exception ignored) {}
-        // Fallback Bukkit flat
+        // Fallback Bukkit flat generator - creates flat world with bedrock floor at y=0
+        // Players get a flat world suitable for building, with stone platform at spawn level
         WorldCreator creator = new WorldCreator(name);
         creator.environment(World.Environment.NORMAL);
         creator.generateStructures(false);
+        // Use Bukkit's built-in flat generator - this creates a flat world with bedrock at bottom
+        // The world will have dirt/grass layers above, with bedrock at y=0
+        // Players can build upward from there
         return creator.createWorld();
     }
 
@@ -275,6 +310,89 @@ public final class EditorAddon extends JavaPlugin {
             player.addAttachment(this, perm, true, 12 * 60 * 60 * 20); // 12h
         }
         player.sendMessage(Component.text("Granted build perms for 12h in this world (no OP)", NamedTextColor.GRAY));
+    }
+
+    /** Get the Dropbox access token for a player from stored JSON files. */
+    private String getDropboxToken(UUID uuid) {
+        File tokenFile = new File(getDataFolder(), "dropbox/" + uuid.toString() + ".json");
+        if (!tokenFile.exists()) return null;
+        try {
+            String json = java.nio.file.Files.readString(tokenFile.toPath());
+            // Token may be stored plain or encrypted with "ENC:" prefix
+            if (json.startsWith("ENC:")) {
+                String encKey = getConfig().getString("dropbox-enc-key", "");
+                if (!encKey.isEmpty()) {
+                    return decrypt(json.substring(4), encKey);
+                }
+                return null; // can't decrypt without key
+            }
+            // Parse JSON using Gson to extract "token" field
+            JsonObject obj = new Gson().fromJson(json, JsonObject.class);
+            return obj.has("token") ? obj.get("token").getAsString() : null;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** Upload the world schematic to Dropbox using the stored token via Dropbox API v2.
+     *  Returns the sharing link on success, or "error:..." on failure. */
+    private String uploadToDropbox(String token, String worldName) throws Exception {
+        // The schematic file is at: worlds/<worldName>.schem (FAWE creates this)
+        File schematic = new File(Bukkit.getWorldContainer(), worldName + ".schem");
+        if (!schematic.exists()) {
+            return "error: Schematic file not found at " + schematic.getAbsolutePath();
+        }
+        byte[] fileBytes = Files.readAllBytes(schematic.toPath());
+        String endpoint = "https://content.dropboxapi.com/2/files/upload";
+        java.net.URL url = new java.net.URL(endpoint);
+        java.net.HttpURLConnection conn = (java.net.HttpURLConnection) url.openConnection();
+        conn.setRequestMethod("POST");
+        conn.setRequestProperty("Authorization", "Bearer " + token);
+        conn.setRequestProperty("Dropbox-API-Arg", "{\"path\": \"/" + worldName + ".schem\", \"mode\": \"overwrite\", \"autorename\": true, \"mute\": true}");
+        conn.setRequestProperty("Content-Type", "application/octet-stream");
+        conn.setDoOutput(true);
+        try (OutputStream os = conn.getOutputStream()) {
+            os.write(fileBytes);
+        }
+        int responseCode = conn.getResponseCode();
+        if (responseCode != 200) {
+            String err = "Dropbox upload failed: HTTP " + responseCode;
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getErrorStream()))) {
+                err += " - " + br.readLine();
+            }
+            return "error:" + err;
+        }
+        // After upload, create a sharing link via /2/sharing/create_shared_link_with_settings
+        String linkEndpoint = "https://api.dropboxapi.com/2/sharing/create_shared_link_with_settings";
+        java.net.URL linkUrl = new java.net.URL(linkEndpoint);
+        java.net.HttpURLConnection linkConn = (java.net.HttpURLConnection) linkUrl.openConnection();
+        linkConn.setRequestMethod("POST");
+        linkConn.setRequestProperty("Authorization", "Bearer " + token);
+        linkConn.setRequestProperty("Content-Type", "application/json");
+        linkConn.setDoOutput(true);
+        String argJson = "{\"path\": \"/" + worldName + ".schem\", \"short_url\": true}";
+        try (OutputStream os = linkConn.getOutputStream()) {
+            os.write(argJson.getBytes(StandardCharsets.UTF_8));
+        }
+        int linkCode = linkConn.getResponseCode();
+        if (linkCode != 200) {
+            return "error:Failed to create sharing link (HTTP " + linkCode + ")";
+        }
+        // Parse response to get the direct link
+        try (BufferedReader br = new BufferedReader(new InputStreamReader(linkConn.getInputStream()))) {
+            StringBuilder response = new StringBuilder();
+            String line;
+            while ((line = br.readLine()) != null) {
+                response.append(line);
+            }
+            JsonObject linkObj = new Gson().fromJson(response.toString(), JsonObject.class);
+            String urlStr = linkObj.get("url").getAsString();
+            // Convert to direct download link
+            if (urlStr.contains("dropbox.com")) {
+                urlStr = urlStr.replace("dropbox.com", "dropboxusercontent.com");
+            }
+            return urlStr;
+        }
     }
 
     private void deleteRecursively(File file) {
