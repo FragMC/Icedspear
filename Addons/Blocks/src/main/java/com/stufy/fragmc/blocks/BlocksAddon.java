@@ -62,9 +62,13 @@ public final class BlocksAddon extends JavaPlugin implements Listener {
             @Override
             public void run() {
                 tick += 0.05;
-                for (Map.Entry<Location, ArmorStand> entry : armourStands.entrySet()) {
+                // Create a copy of the entry set to avoid ConcurrentModificationException
+                for (Map.Entry<Location, ArmorStand> entry : new HashMap<>(armourStands).entrySet()) {
                     ArmorStand stand = entry.getValue();
-                    if (stand == null || stand.isDead()) continue;
+                    if (stand == null || stand.isDead()) {
+                        armourStands.remove(entry.getKey());
+                        continue;
+                    }
                     // Slow spin
                     stand.setHeadPose(new org.bukkit.util.EulerAngle(0, tick * 0.5, 0));
                     // Bobbing 0.2 blocks up/down

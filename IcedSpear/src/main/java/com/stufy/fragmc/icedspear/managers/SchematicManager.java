@@ -15,12 +15,16 @@ import com.sk89q.worldedit.math.BlockVector3;
 import com.sk89q.worldedit.session.ClipboardHolder;
 import com.stufy.fragmc.icedspear.IcedSpear;
 import org.bukkit.Location;
+import org.bukkit.scheduler.BukkitRunnable;
 
 import java.io.*;
 import java.net.URL;
 import java.nio.file.Files;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 import org.bukkit.util.BoundingBox;
 
@@ -29,6 +33,7 @@ public class SchematicManager {
     private final File schematicsFolder;
     private final Map<String, String> mapToSchematic;
     private JsonObject mapData;
+    private boolean mapDataLoaded = false;
 
     public SchematicManager(IcedSpear plugin) {
         this.plugin = plugin;
@@ -39,116 +44,209 @@ public class SchematicManager {
             schematicsFolder.mkdirs();
         }
 
-        loadMapData();
+        // Load map data asynchronously to avoid blocking the main thread on enable
+        loadMapDataAsync();
     }
 
-    public void loadMapData() {
+    public void loadMapDataAsync() {
+        loadMapDataAsync(null);
+    }
+
+    public void loadMapDataAsync(Consumer<Boolean> callback) {
         String jsonUrl = plugin.getConfig().getString("map-data-url", "");
 
         if (jsonUrl.isEmpty()) {
             plugin.getLogger().warning("No map-data-url configured!");
+            mapDataLoaded = true;
+            if (callback != null) callback.accept(false);
             return;
         }
 
-        try {
-            plugin.getLogger().info("Loading map data from: " + jsonUrl);
+        plugin.getLogger().info("Loading map data asynchronously from: " + jsonUrl);
 
-            URL url = new URL(jsonUrl);
-            java.net.HttpURLConnection connection = (java.net.HttpURLConnection) url.openConnection();
-            connection.setInstanceFollowRedirects(true); // Follow redirects (http -> https)
-            connection.setRequestProperty("User-Agent", "IcedSpear/1.0"); // Some servers require user agent
-            connection.connect();
+        // Run the HTTP request asynchronously using Bukkit's async scheduler
+        new BukkitRunnable() {
+            @Override
+            public void run() {
+                try {
+                    // Use CompletableFuture with timeout for the HTTP request
+                    CompletableFuture<Boolean> future = CompletableFuture.supplyAsync(() -> {
+                        try {
+                            return fetchAndParseMapData(jsonUrl);
+                        } catch (Exception e) {
+                            plugin.getLogger().severe("Failed to load map data: " + e.getMessage());
+                            e.printStackTrace();
+                            return false;
+                        }
+                    });
 
-            int responseCode = connection.getResponseCode();
-            plugin.getLogger().info("HTTP Response Code: " + responseCode);
+                    // Wait with timeout (10 seconds for the HTTP request)
+                    Boolean success = future.get(10, TimeUnit.SECONDS);
 
-            if (responseCode == 301 || responseCode == 302) {
-                String newUrl = connection.getHeaderField("Location");
-                plugin.getLogger().info("Redirected to: " + newUrl);
-                connection = (java.net.HttpURLConnection) new URL(newUrl).openConnection();
-                connection.connect();
-            }
+                    // Run callback on main thread
+                    new BukkitRunnable() {
+                        @Override
+                        public void run() {
+                            mapDataLoaded = true;
+                            if (success) {
+                                plugin.getLogger().info("Successfully loaded " + mapToSchematic.size() + " maps from external JSON");
+                            }
+                            if (callback != null) callback.accept(success);
+                        }
+                    }.runTask(plugin);
 
-            BufferedReader reader = new BufferedReader(new InputStreamReader(connection.getInputStream()));
-            StringBuilder json = new StringBuilder();
-            String line;
-
-            while ((line = reader.readLine()) != null) {
-                json.append(line);
-            }
-            reader.close();
-
-            String jsonString = json.toString();
-            plugin.getLogger().info("Received JSON (first 200 chars): " +
-                    jsonString.substring(0, Math.min(200, jsonString.length())));
-
-            // Check if response is HTML (error page)
-            if (jsonString.trim().startsWith("<")) {
-                plugin.getLogger().severe("URL returned HTML instead of JSON! Check if the URL is correct.");
-                plugin.getLogger().severe("Response: " + jsonString.substring(0, Math.min(500, jsonString.length())));
-                return;
-            }
-
-            Gson gson = new Gson();
-            mapData = gson.fromJson(jsonString, JsonObject.class);
-
-            if (mapData == null) {
-                plugin.getLogger().severe("Failed to parse JSON - mapData is null");
-                return;
-            }
-
-            // Parse map data - supports both legacy format (top-level keys with schematic) and new format (maps array with schematic_url)
-            mapToSchematic.clear();
-            // Handle new format: { "maps": [ {id, schematic_url, ...}, ... ] }
-            if (mapData.has("maps") && mapData.get("maps").isJsonArray()) {
-                var mapsArray = mapData.getAsJsonArray("maps");
-                for (var element : mapsArray) {
-                    if (!element.isJsonObject()) continue;
-                    JsonObject mapInfo = element.getAsJsonObject();
-                    String mapName = null;
-                    String schematic = null;
-                    // New format uses id and schematic_url, legacy uses key and schematic
-                    if (mapInfo.has("id") && !mapInfo.get("id").isJsonNull()) {
-                        mapName = mapInfo.get("id").getAsString();
-                    } else if (mapInfo.has("name") && !mapInfo.get("name").isJsonNull()) {
-                        mapName = mapInfo.get("name").getAsString();
-                    }
-                    if (mapInfo.has("schematic_url") && !mapInfo.get("schematic_url").isJsonNull()) {
-                        schematic = mapInfo.get("schematic_url").getAsString();
-                    } else if (mapInfo.has("schematic") && !mapInfo.get("schematic").isJsonNull()) {
-                        schematic = mapInfo.get("schematic").getAsString();
-                    }
-                    if (mapName != null && schematic != null && !schematic.isEmpty()) {
-                        mapToSchematic.put(mapName, schematic);
-                        plugin.getLogger().info("Loaded map (new format): " + mapName + " -> " + schematic);
-                    }
+                } catch (java.util.concurrent.TimeoutException e) {
+                    plugin.getLogger().severe("Timeout loading map data from " + jsonUrl + " (10s)");
+                    new BukkitRunnable() {
+                        @Override
+                        public void run() {
+                            mapDataLoaded = true;
+                            if (callback != null) callback.accept(false);
+                        }
+                    }.runTask(plugin);
+                } catch (Exception e) {
+                    plugin.getLogger().severe("Failed to load map data: " + e.getMessage());
+                    e.printStackTrace();
+                    new BukkitRunnable() {
+                        @Override
+                        public void run() {
+                            mapDataLoaded = true;
+                            if (callback != null) callback.accept(false);
+                        }
+                    }.runTask(plugin);
                 }
             }
-            // Handle legacy format: { "tutorial": {schematic: "tutorial39", ...}, "unholygauntlet": {...} }
-            for (String mapName : mapData.keySet()) {
-                if (mapName.equals("maps")) continue; // already handled
-                var element = mapData.get(mapName);
+        }.runTaskAsynchronously(plugin);
+    }
+
+    private boolean fetchAndParseMapData(String jsonUrl) throws Exception {
+        URL url = new URL(jsonUrl);
+        java.net.HttpURLConnection connection = (java.net.HttpURLConnection) url.openConnection();
+        connection.setInstanceFollowRedirects(true);
+        connection.setRequestProperty("User-Agent", "IcedSpear/2.0");
+        connection.setConnectTimeout(5000); // 5 second connect timeout
+        connection.setReadTimeout(10000);   // 10 second read timeout
+        connection.connect();
+
+        int responseCode = connection.getResponseCode();
+        plugin.getLogger().info("HTTP Response Code: " + responseCode);
+
+        if (responseCode == 301 || responseCode == 302) {
+            String newUrl = connection.getHeaderField("Location");
+            plugin.getLogger().info("Redirected to: " + newUrl);
+            connection = (java.net.HttpURLConnection) new URL(newUrl).openConnection();
+            connection.setConnectTimeout(5000);
+            connection.setReadTimeout(10000);
+            connection.connect();
+        }
+
+        if (responseCode != 200) {
+            plugin.getLogger().warning("Failed to fetch map data: HTTP " + responseCode);
+            return false;
+        }
+
+        BufferedReader reader = new BufferedReader(new InputStreamReader(connection.getInputStream()));
+        StringBuilder json = new StringBuilder();
+        String line;
+
+        while ((line = reader.readLine()) != null) {
+            json.append(line);
+        }
+        reader.close();
+
+        String jsonString = json.toString();
+        plugin.getLogger().info("Received JSON (first 200 chars): " +
+                jsonString.substring(0, Math.min(200, jsonString.length())));
+
+        // Check if response is HTML (error page)
+        if (jsonString.trim().startsWith("<")) {
+            plugin.getLogger().severe("URL returned HTML instead of JSON! Check if the URL is correct.");
+            plugin.getLogger().severe("Response: " + jsonString.substring(0, Math.min(500, jsonString.length())));
+            return false;
+        }
+
+        Gson gson = new Gson();
+        mapData = gson.fromJson(jsonString, JsonObject.class);
+
+        if (mapData == null) {
+            plugin.getLogger().severe("Failed to parse JSON - mapData is null");
+            return false;
+        }
+
+        // Parse map data - supports both legacy format (top-level keys with schematic) and new format (maps array with schematic_url)
+        mapToSchematic.clear();
+        // Handle new format: { "maps": [ {id, schematic_url, ...}, ... ] }
+        if (mapData.has("maps") && mapData.get("maps").isJsonArray()) {
+            var mapsArray = mapData.getAsJsonArray("maps");
+            for (var element : mapsArray) {
                 if (!element.isJsonObject()) continue;
                 JsonObject mapInfo = element.getAsJsonObject();
-                // Skip if it's not a map object (e.g., has no schematic)
+                String mapName = null;
                 String schematic = null;
-                if (mapInfo.has("schematic") && !mapInfo.get("schematic").isJsonNull()) {
-                    schematic = mapInfo.get("schematic").getAsString();
-                } else if (mapInfo.has("schematic_url") && !mapInfo.get("schematic_url").isJsonNull()) {
-                    schematic = mapInfo.get("schematic_url").getAsString();
+                // New format uses id and schematic_url, legacy uses key and schematic
+                if (mapInfo.has("id") && !mapInfo.get("id").isJsonNull()) {
+                    mapName = mapInfo.get("id").getAsString();
+                } else if (mapInfo.has("name") && !mapInfo.get("name").isJsonNull()) {
+                    mapName = mapInfo.get("name").getAsString();
                 }
-                if (schematic != null && !schematic.isEmpty() && !mapToSchematic.containsKey(mapName)) {
+                if (mapInfo.has("schematic_url") && !mapInfo.get("schematic_url").isJsonNull()) {
+                    schematic = mapInfo.get("schematic_url").getAsString();
+                } else if (mapInfo.has("schematic") && !mapInfo.get("schematic").isJsonNull()) {
+                    schematic = mapInfo.get("schematic").getAsString();
+                }
+                if (mapName != null && schematic != null && !schematic.isEmpty()) {
                     mapToSchematic.put(mapName, schematic);
-                    plugin.getLogger().info("Loaded map (legacy format): " + mapName + " -> " + schematic);
+                    plugin.getLogger().info("Loaded map (new format): " + mapName + " -> " + schematic);
                 }
             }
-
-            plugin.getLogger().info("Successfully loaded " + mapToSchematic.size() + " maps from external JSON");
-
-        } catch (Exception e) {
-            plugin.getLogger().severe("Failed to load map data: " + e.getMessage());
-            e.printStackTrace();
         }
+        // Handle legacy format: { "tutorial": {schematic: "tutorial39", ...}, "unholygauntlet": {...} }
+        for (String mapName : mapData.keySet()) {
+            if (mapName.equals("maps")) continue; // already handled
+            var element = mapData.get(mapName);
+            if (!element.isJsonObject()) continue;
+            JsonObject mapInfo = element.getAsJsonObject();
+            // Skip if it's not a map object (e.g., has no schematic)
+            String schematic = null;
+            if (mapInfo.has("schematic") && !mapInfo.get("schematic").isJsonNull()) {
+                schematic = mapInfo.get("schematic").getAsString();
+            } else if (mapInfo.has("schematic_url") && !mapInfo.get("schematic_url").isJsonNull()) {
+                schematic = mapInfo.get("schematic_url").getAsString();
+            }
+            if (schematic != null && !schematic.isEmpty() && !mapToSchematic.containsKey(mapName)) {
+                mapToSchematic.put(mapName, schematic);
+                plugin.getLogger().info("Loaded map (legacy format): " + mapName + " -> " + schematic);
+            }
+        }
+
+        return true;
+    }
+
+    public boolean isMapDataLoaded() {
+        return mapDataLoaded;
+    }
+
+    /**
+     * Wait for map data to be loaded, with timeout.
+     * @param timeoutSeconds maximum seconds to wait
+     * @return true if loaded successfully, false if timeout or error
+     */
+    public boolean waitForMapData(int timeoutSeconds) {
+        long startTime = System.currentTimeMillis();
+        long timeoutMillis = timeoutSeconds * 1000L;
+
+        while (!mapDataLoaded) {
+            if (System.currentTimeMillis() - startTime > timeoutMillis) {
+                return false;
+            }
+            try {
+                Thread.sleep(50);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+        return true;
     }
 
     public boolean pasteSchematic(String schematicName, Location location) {

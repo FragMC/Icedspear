@@ -11,14 +11,14 @@ folia-supported: false
 
 commands:
   map:
-    description: Map editor commands (create, save, linkdropbox)
-    usage: /map <create|save|linkdropbox> [args]
+    description: Map editor commands (create, save, linkdropbox, leave)
+    usage: /map <create|save|linkdropbox|leave> [args]
     permission: icedspear.map
-  editor:
+  mapedit:
     description: Editor preview - save to Dropbox and toggle play view
-    usage: /editor <preview|edit> 
+    usage: /mapedit <preview|edit> 
     permission: editor.use
-    aliases: [editormode, preview]
+    aliases: [editor, editormode, preview]
 
 permissions:
   editor.use:

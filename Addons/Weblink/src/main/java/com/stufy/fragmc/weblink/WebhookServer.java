@@ -115,9 +115,9 @@ public class WebhookServer {
         byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
         ex.getResponseHeaders().set("Content-Type", "application/json");
         ex.sendResponseHeaders(status, bytes.length);
-        OutputStream os = ex.getResponseBody();
-        os.write(bytes);
-        os.close();
+        try (OutputStream os = ex.getResponseBody()) {
+            os.write(bytes);
+        }
     }
 
     private boolean handlePreflight(HttpExchange ex) throws IOException {

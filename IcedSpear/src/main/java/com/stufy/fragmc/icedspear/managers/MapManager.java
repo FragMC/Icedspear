@@ -160,6 +160,17 @@ public class MapManager {
     }
 
     private void pasteSchematic(MapInstance instance) {
+            // Wait for map data to load (with timeout)
+            if (!schematicManager.isMapDataLoaded()) {
+                plugin.getLogger().info("Waiting for map data to load...");
+                boolean loaded = schematicManager.waitForMapData(15); // Wait up to 15 seconds
+                if (!loaded) {
+                    plugin.getLogger().severe("Timeout waiting for map data to load for map: " + instance.getMapName());
+                    instance.setState(MapState.ERROR);
+                    return;
+                }
+            }
+
         String schematicName = schematicManager.getSchematicForMap(instance.getMapName());
 
         if (schematicName == null) {

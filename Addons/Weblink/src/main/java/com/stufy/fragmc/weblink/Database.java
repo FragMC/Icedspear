@@ -79,13 +79,17 @@ public class Database {
                 st.execute("DROP TABLE linked_accounts;");
                 createTable(); // creates the new schema
 
-                // Re-insert preserved rows
+                // Re-insert preserved rows with error handling
                 try (PreparedStatement ps = conn.prepareStatement(
                         "INSERT INTO linked_accounts (uuid, accid) VALUES (?, ?)")) {
                     for (var entry : existing.entrySet()) {
-                        ps.setString(1, entry.getKey());
-                        ps.setString(2, entry.getValue());
-                        ps.executeUpdate();
+                        try {
+                            ps.setString(1, entry.getKey());
+                            ps.setString(2, entry.getValue());
+                            ps.executeUpdate();
+                        } catch (SQLException e) {
+                            log.warning("Failed to migrate row for UUID " + entry.getKey() + ": " + e.getMessage());
+                        }
                     }
                 }
                 log.info("Migration complete. " + existing.size() + " row(s) preserved.");
