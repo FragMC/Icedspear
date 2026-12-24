@@ -3,22 +3,18 @@ version: '2.0.0-alpha'
 main: com.stufy.fragmc.editor.EditorAddon
 api-version: '26.2'
 author: FragMC
-description: Lightweight server map editor - Multiverse + Dropbox, no OP
+description: Lightweight server map editor - Void worlds + Dropbox, no OP
 depend: [IcedSpear]
-softdepend: [Multiverse-Core, FastAsyncWorldEdit, Vault, Floodgate, Geyser-Spigot]
+softdepend: [FastAsyncWorldEdit, Vault, Floodgate, Geyser-Spigot]
 load: POSTWORLD
 folia-supported: false
 
 commands:
-  map:
-    description: Map editor commands (create, save, linkdropbox, leave)
-    usage: /map <create|save|linkdropbox|leave> [args]
+  editor:
+    description: Map editor commands (create, preview, edit, save, linkdropbox, leave)
+    usage: /editor <create|preview|edit|save|linkdropbox|leave> [args]
     permission: icedspear.map
-  mapedit:
-    description: Editor preview - save to Dropbox and toggle play view
-    usage: /mapedit <preview|edit> 
-    permission: editor.use
-    aliases: [editor, editormode, preview]
+    aliases: [mapedit, editormode, preview]
 
 permissions:
   editor.use:

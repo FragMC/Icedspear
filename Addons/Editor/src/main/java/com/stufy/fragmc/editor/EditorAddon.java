@@ -34,7 +34,7 @@ import java.util.UUID;
  * EditorAddon - EXTREMELY LIGHTWEIGHT server map editor.
  * - No OP, only per-world FAWE perms via PermissionAttachment
  * - First use forces Dropbox link
- * - Uses Multiverse if present, else Bukkit WorldCreator (flat)
+ * - Uses pure Bukkit void worlds (FLAT + empty chunk generator)
  * - Stores dropbox tokens as tiny JSON files (1KB per player), not server DB
  */
 public final class EditorAddon extends JavaPlugin {
@@ -60,14 +60,12 @@ public final class EditorAddon extends JavaPlugin {
                 dropboxTokens.put(UUID.fromString(uuid), token);
             } catch (Exception ignored) {}
         }
-        // Register command executors with tab completion
-        MapCommandExecutor mapExec = new MapCommandExecutor(this);
-        MapCommandTabCompleter mapTab = new MapCommandTabCompleter();
-        getCommand("map").setExecutor(mapExec);
-        getCommand("map").setTabCompleter(mapTab);
-        MapEditCommandExecutor editExec = new MapEditCommandExecutor(this);
-        getCommand("mapedit").setExecutor(editExec);
-        getLogger().info("EditorAddon 2.0.9-alpha enabled - lightweight, Multiverse=" + (Bukkit.getPluginManager().getPlugin("Multiverse-Core") != null) + ", Dropbox encrypt=" + (!encKey.isEmpty()));
+        // Register the main /editor command (aliases: mapedit, editormode, preview)
+        MapCommandExecutor exec = new MapCommandExecutor(this);
+        MapCommandTabCompleter tab = new MapCommandTabCompleter();
+        getCommand("editor").setExecutor(exec);
+        getCommand("editor").setTabCompleter(tab);
+        getLogger().info("EditorAddon 2.0.13-alpha enabled - void edit worlds, Dropbox encrypt=" + (!encKey.isEmpty()));
     }
 
     private String encrypt(String plain, String key) {
@@ -116,7 +114,7 @@ public final class EditorAddon extends JavaPlugin {
     // Command executors
     // ──────────────────────────────────────────────────────────────────────
 
-    /** /map subcommands: create, save, linkdropbox, leave */
+    /** /editor subcommands: create, preview, edit, save, linkdropbox, leave */
     private static class MapCommandExecutor implements CommandExecutor {
         private final EditorAddon plugin;
         MapCommandExecutor(EditorAddon p) { plugin = p; }
@@ -128,45 +126,25 @@ public final class EditorAddon extends JavaPlugin {
                 return true;
             }
             if (args.length == 0) {
-                player.sendMessage(Component.text("Usage: /map <create|save|linkdropbox|leave>", NamedTextColor.YELLOW));
+                player.sendMessage(Component.text("Usage: /editor <create|preview|edit|save|linkdropbox|leave>", NamedTextColor.YELLOW));
                 return true;
             }
             switch (args[0].toLowerCase()) {
-                case "create"     -> plugin.handleCreate(player, args);
-                case "save"       -> plugin.handleSave(player, args);
-                case "linkdropbox"-> plugin.handleLinkDropbox(player, args);
-                case "leave"      -> plugin.handleLeave(player);
-                default           -> player.sendMessage(Component.text("Unknown: /map create|save|linkdropbox|leave", NamedTextColor.RED));
+                case "create"      -> plugin.handleCreate(player, args);
+                case "preview"     -> plugin.handlePreview(player);
+                case "edit"        -> plugin.handleEditMode(player);
+                case "save"        -> plugin.handleSave(player, args);
+                case "linkdropbox" -> plugin.handleLinkDropbox(player, args);
+                case "leave"       -> plugin.handleLeave(player);
+                default            -> player.sendMessage(Component.text("Unknown: /editor create|preview|edit|save|linkdropbox|leave", NamedTextColor.RED));
             }
             return true;
         }
     }
 
-    /** /mapedit - alias for the old /editor command */
-    private static class MapEditCommandExecutor implements CommandExecutor {
-        private final EditorAddon plugin;
-        MapEditCommandExecutor(EditorAddon p) { plugin = p; }
-
-        @Override
-        public boolean onCommand(CommandSender sender, Command cmd, String label, String[] args) {
-            if (!(sender instanceof Player player)) {
-                sender.sendMessage(Component.text("Players only", NamedTextColor.RED));
-                return true;
-            }
-            if (args.length == 0 || args[0].equalsIgnoreCase("preview")) {
-                plugin.handlePreview(player);
-            } else if (args[0].equalsIgnoreCase("edit")) {
-                plugin.handleEditMode(player);
-            } else {
-                player.sendMessage(Component.text("Usage: /mapedit <preview|edit>", NamedTextColor.YELLOW));
-            }
-            return true;
-        }
-    }
-
-    /** Tab completion for /map */
+    /** Tab completion for /editor */
     private static class MapCommandTabCompleter implements TabCompleter {
-        private final List<String> SUBCOMMANDS = List.of("create", "save", "linkdropbox", "leave");
+        private final List<String> SUBCOMMANDS = List.of("create", "preview", "edit", "save", "linkdropbox", "leave");
         private final List<String> CREATE_NAMES = List.of(); // filled dynamically in handleCreate
 
         @Override
@@ -226,18 +204,18 @@ public final class EditorAddon extends JavaPlugin {
     private void handleCreate(Player player, String[] args) {
         // First use -> force Dropbox link
         if (!dropboxTokens.containsKey(player.getUniqueId())) {
-            player.sendMessage(Component.text("Please link your Dropbox first: /map linkdropbox <token>", NamedTextColor.RED));
+            player.sendMessage(Component.text("Please link your Dropbox first: /editor linkdropbox <token>", NamedTextColor.RED));
             player.sendMessage(Component.text("Get token from https://www.dropbox.com/developers/console/apps/create -> Scoped Access -> App Folder -> Add a name for your app (recommended in the format FMC-MAPBOX-[MINECRAFT USERNAME]) -> Agree to the Dropbox T&Cs -> Create App", NamedTextColor.GRAY));
             return;
         }
         if (args.length < 2) {
-            player.sendMessage(Component.text("Usage: /map create <name>", NamedTextColor.YELLOW));
+            player.sendMessage(Component.text("Usage: /editor create <name>", NamedTextColor.YELLOW));
             return;
         }
         String name = args[1].replaceAll("[^a-zA-Z0-9_-]", "");
         String worldName = "edit-" + player.getName() + "-" + name;
 
-        // Create isolated Multiverse world (or Bukkit flat if Multiverse not present)
+        // Create isolated void world (pure Bukkit, no Multiverse needed)
         if (Bukkit.getWorld(worldName) != null) {
             player.sendMessage(Component.text("World already exists: " + worldName, NamedTextColor.YELLOW));
             teleportToWorld(player, worldName);
@@ -251,13 +229,13 @@ public final class EditorAddon extends JavaPlugin {
         // Grant lightweight perms only in this world (no OP)
         grantEditPerms(player);
         teleportToWorld(player, worldName);
-        player.sendMessage(Component.text("Created edit world: " + worldName + " (Multiverse: " + (Bukkit.getPluginManager().getPlugin("Multiverse-Core") != null) + ")", NamedTextColor.GREEN));
-        player.sendMessage(Component.text("Build with FAWE, then /map save " + name, NamedTextColor.GRAY));
+        player.sendMessage(Component.text("Created void edit world: " + worldName + " - one stone block at center to start building", NamedTextColor.GREEN));
+        player.sendMessage(Component.text("Build with FAWE, then /editor save " + name, NamedTextColor.GRAY));
     }
 
     private void handleSave(Player player, String[] args) {
         if (!dropboxTokens.containsKey(player.getUniqueId())) {
-            player.sendMessage(Component.text("Link Dropbox first: /map linkdropbox", NamedTextColor.RED));
+            player.sendMessage(Component.text("Link Dropbox first: /editor linkdropbox", NamedTextColor.RED));
             return;
         }
         String worldName = player.getWorld().getName();
@@ -280,7 +258,7 @@ public final class EditorAddon extends JavaPlugin {
             player.sendMessage(Component.text("Granting FAWE perms for save operation...", NamedTextColor.GRAY));
         }
         // Dispatch //copy to copy build to clipboard, then //schem to save schematic
-        // Note: User must have made a selection with FAWE wand (gold pickaxe) prior to running /map save
+        // Note: User must have made a selection with FAWE wand (gold pickaxe) prior to running /editor save
         Bukkit.dispatchCommand(player, "fawe clipboard save");
         Bukkit.dispatchCommand(player, "fawe schem save " + worldName);
         player.sendMessage(Component.text("FAWE save dispatched - use //copy and //schem in-game", NamedTextColor.YELLOW));
@@ -314,7 +292,7 @@ public final class EditorAddon extends JavaPlugin {
 
     private void handleLinkDropbox(Player player, String[] args) {
         if (args.length < 2) {
-            player.sendMessage(Component.text("Usage: /map linkdropbox <dropbox_token_or_code>", NamedTextColor.YELLOW));
+            player.sendMessage(Component.text("Usage: /editor linkdropbox <dropbox_token_or_code>", NamedTextColor.YELLOW));
             player.sendMessage(Component.text("Get from Dropbox App console", NamedTextColor.GRAY));
             return;
         }
@@ -332,36 +310,43 @@ public final class EditorAddon extends JavaPlugin {
             player.sendMessage(Component.text("Failed to save token", NamedTextColor.RED));
             return;
         }
-        player.sendMessage(Component.text("Dropbox linked! You can now /map create", NamedTextColor.GREEN));
+        player.sendMessage(Component.text("Dropbox linked! You can now /editor create", NamedTextColor.GREEN));
     }
 
     private World createEditWorld(String name) {
-        World world = null;
-        // Try Multiverse first with FlatLands generator (void-like flat world)
-        try {
-            if (Bukkit.getPluginManager().getPlugin("Multiverse-Core") != null) {
-                WorldCreator creator = new WorldCreator(name);
-                creator.environment(World.Environment.NORMAL);
-                creator.generateStructures(false);
-                creator.generator("FlatLands");
-                world = creator.createWorld();
-            }
-        } catch (Exception ignored) {}
+        WorldCreator worldCreator = new WorldCreator(name);
+        worldCreator.environment(World.Environment.NORMAL);
+        worldCreator.type(org.bukkit.WorldType.FLAT);
+        worldCreator.generateStructures(false);
+        worldCreator.generator(new org.bukkit.generator.ChunkGenerator() {
+            @Override
+            public void generateNoise(org.bukkit.generator.WorldInfo worldInfo,
+                    java.util.Random random, int chunkX, int chunkZ,
+                    org.bukkit.generator.ChunkGenerator.ChunkData chunkData) {}
+            @Override
+            public void generateSurface(org.bukkit.generator.WorldInfo worldInfo,
+                    java.util.Random random, int chunkX, int chunkZ,
+                    org.bukkit.generator.ChunkGenerator.ChunkData chunkData) {}
+            @Override
+            public boolean shouldGenerateNoise() { return false; }
+            @Override
+            public boolean shouldGenerateSurface() { return false; }
+            @Override
+            public boolean shouldGenerateCaves() { return false; }
+            @Override
+            public boolean shouldGenerateDecorations() { return false; }
+            @Override
+            public boolean shouldGenerateMobs() { return false; }
+            @Override
+            public boolean shouldGenerateStructures() { return false; }
+        });
 
-        if (world == null) {
-            // Fallback Bukkit flat generator with custom void-like settings (1 layer of bedrock at y=0 or 1 stone block at 0,64,0)
-            WorldCreator creator = new WorldCreator(name);
-            creator.environment(World.Environment.NORMAL);
-            creator.generateStructures(false);
-            // Built-in flat generator
-            world = creator.createWorld();
-        }
-
+        World world = worldCreator.createWorld();
         if (world != null) {
-            // Ensure 1 stone block exists at spawn location (0, 64, 0) to start on
-            org.bukkit.Location spawn = world.getSpawnLocation();
-            if (spawn.getY() < 1) spawn.setY(64);
-            world.getBlockAt(spawn).setType(org.bukkit.Material.STONE);
+            int y = world.getMinHeight() + 64;
+            org.bukkit.Location spawnLoc = new org.bukkit.Location(world, 0.5, y, 0.5);
+            world.setSpawnLocation(spawnLoc);
+            world.getBlockAt(0, y - 1, 0).setType(org.bukkit.Material.STONE);
         }
         return world;
     }
