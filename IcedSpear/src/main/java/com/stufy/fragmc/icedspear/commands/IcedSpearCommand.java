@@ -166,7 +166,7 @@ public class IcedSpearCommand implements CommandExecutor, TabCompleter {
 
     private void handleReload(CommandSender sender) {
         plugin.reloadConfig();
-        schematicManager.loadMapData();
+        schematicManager.loadMapDataAsync();
         sender.sendMessage(ChatColor.GREEN + "Configuration reloaded!");
     }
 
@@ -201,7 +201,7 @@ public class IcedSpearCommand implements CommandExecutor, TabCompleter {
                 return;
             }
             configManager.setMapDataUrl(args[1]);
-            schematicManager.loadMapData();
+            schematicManager.loadMapDataAsync();
             sender.sendMessage(ChatColor.GREEN + "Map data URL updated and reloaded!");
         } else {
             sendConfigUsage(sender);
