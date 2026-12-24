@@ -14,6 +14,7 @@ import org.bukkit.plugin.java.JavaPlugin;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
 
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.Gson;
 
@@ -34,14 +35,20 @@ import java.util.UUID;
  * EditorAddon - EXTREMELY LIGHTWEIGHT server map editor.
  * - No OP, only per-world FAWE perms via PermissionAttachment
  * - First use forces Dropbox link
- * - Uses pure Bukkit void worlds (FLAT + empty chunk generator)
+ * - Uses pure Bukkit void worlds (FLAT + no-op chunk generator, old folders recreated fresh)
+ * - Unsaved edit worlds prompt to save on leave, are deleted 5 minutes later with
+ *   recurring warnings, and any leftover edit worlds are deleted on server restart
  * - Stores dropbox tokens as tiny JSON files (1KB per player), not server DB
  */
 public final class EditorAddon extends JavaPlugin {
 
     private final Map<UUID, String> dropboxTokens = new HashMap<>();
     private final Map<UUID, org.bukkit.permissions.PermissionAttachment> playerAttachments = new HashMap<>();
+    private final Map<String, UUID> pendingWorldOwners = new HashMap<>();   // edit-world name -> owner
+    private final Map<String, Long> pendingDeleteAt = new HashMap<>();     // edit-world name -> deadline (epoch ms)
+    private final java.util.Set<String> savedThisSession = new java.util.HashSet<>();
     private File dropboxDir;
+    private File pendingDeleteFile;
 
     @Override
     public void onEnable() {
@@ -65,7 +72,28 @@ public final class EditorAddon extends JavaPlugin {
         MapCommandTabCompleter tab = new MapCommandTabCompleter();
         getCommand("editor").setExecutor(exec);
         getCommand("editor").setTabCompleter(tab);
-        getLogger().info("EditorAddon 2.0.13-alpha enabled - void edit worlds, Dropbox encrypt=" + (!encKey.isEmpty()));
+        // Restore pending unsaved-world deletions that survived a restart (persisted 5-min timers)
+        loadPendingDeletes();
+        // Editor worlds are disposable: wipe any leftover edit-* folders on restart so no space is wasted
+        File worldContainer = Bukkit.getWorldContainer();
+        if (worldContainer != null) {
+            File[] leftovers = worldContainer.listFiles((d, n) -> n.startsWith("edit-"));
+            if (leftovers != null) {
+                for (File f : leftovers) {
+                    getLogger().info("Deleting leftover editor world on startup: " + f.getName());
+                    pendingWorldOwners.remove(f.getName());
+                    pendingDeleteAt.remove(f.getName());
+                    deleteRecursively(f);
+                }
+                File[] schems = worldContainer.listFiles((d, n) -> n.startsWith("edit-") && n.endsWith(".schem"));
+                if (schems != null) for (File f : schems) f.delete();
+            }
+        }
+        savePendingDeletes();
+        // Recurring 30s sweep: warn online owners + delete worlds past their 5-minute deadline
+        Bukkit.getScheduler().runTaskTimer(this, this::processPendingDeletes, 60L, 600L);
+        Bukkit.getPluginManager().registerEvents(new EditorListener(this), this);
+        getLogger().info("EditorAddon 2.0.15-alpha enabled - void edit worlds, 5-min unsaved-world cleanup, Dropbox encrypt=" + (!encKey.isEmpty()));
     }
 
     private String encrypt(String plain, String key) {
@@ -107,14 +135,107 @@ public final class EditorAddon extends JavaPlugin {
 
     @Override
     public void onDisable() {
+        // Persist pending deletions so a restart wipes unsaved worlds instead of leaving them on disk
+        savePendingDeletes();
         getLogger().info("EditorAddon disabled");
+    }
+
+    // ──────────────────────────────────────────────────────────────────────
+    // Unsaved-world lifecycle: prompt on leave, delete 5 min later, wipe on restart
+    // ──────────────────────────────────────────────────────────────────────
+
+    private void loadPendingDeletes() {
+        pendingDeleteFile = new File(getDataFolder(), "pending-delete.json");
+        if (!pendingDeleteFile.exists()) return;
+        try {
+            JsonObject obj = new Gson().fromJson(new String(Files.readAllBytes(pendingDeleteFile.toPath())), JsonObject.class);
+            for (Map.Entry<String, JsonElement> e : obj.entrySet()) {
+                JsonObject o = e.getValue().getAsJsonObject();
+                pendingWorldOwners.put(e.getKey(), UUID.fromString(o.get("owner").getAsString()));
+                pendingDeleteAt.put(e.getKey(), o.get("deadline").getAsLong());
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void savePendingDeletes() {
+        try {
+            JsonObject obj = new JsonObject();
+            for (String worldName : pendingDeleteAt.keySet()) {
+                JsonObject o = new JsonObject();
+                o.addProperty("owner", pendingWorldOwners.get(worldName).toString());
+                o.addProperty("deadline", pendingDeleteAt.get(worldName));
+                obj.add(worldName, o);
+            }
+            if (pendingDeleteFile == null) pendingDeleteFile = new File(getDataFolder(), "pending-delete.json");
+            Files.writeString(pendingDeleteFile.toPath(), new Gson().toJson(obj));
+        } catch (Exception ignored) {}
+    }
+
+    /** Schedule an edit world for deletion 5 minutes from now (owner is told to save or discard). */
+    private void schedulePendingDeletion(String worldName, UUID owner) {
+        if (!pendingDeleteAt.containsKey(worldName)) {
+            pendingWorldOwners.put(worldName, owner);
+            pendingDeleteAt.put(worldName, System.currentTimeMillis() + 5 * 60_000L);
+            savePendingDeletes();
+        }
+    }
+
+    /** Recurring sweep (every 30s): delete worlds past their deadline, warn online owners meanwhile. */
+    private void processPendingDeletes() {
+        for (String worldName : new ArrayList<>(pendingDeleteAt.keySet())) {
+            World world = Bukkit.getWorld(worldName);
+            if (world != null && !world.getPlayers().isEmpty()) continue; // don't yank players out mid-build
+            long remaining = pendingDeleteAt.get(worldName) - System.currentTimeMillis();
+            if (remaining <= 0) {
+                forceDeleteEditWorld(worldName);
+                continue;
+            }
+            UUID owner = pendingWorldOwners.get(worldName);
+            if (owner != null) {
+                Player p = Bukkit.getPlayer(owner);
+                if (p != null) {
+                    int min = (int) Math.max(1, Math.ceil(remaining / 60000.0));
+                    p.sendMessage(Component.text("Your edit world '" + worldName + "' will be deleted in " + min + " min - it has not been saved. /editor save <name> to keep it, /editor discard to delete now.", NamedTextColor.RED));
+                }
+            }
+        }
+    }
+
+    private void forceDeleteEditWorld(String worldName) {
+        pendingWorldOwners.remove(worldName);
+        pendingDeleteAt.remove(worldName);
+        savedThisSession.remove(worldName);
+        savePendingDeletes();
+        World world = Bukkit.getWorld(worldName);
+        if (world != null && world.getPlayers().isEmpty()) {
+            Bukkit.unloadWorld(world, false);
+        }
+        File folder = new File(Bukkit.getWorldContainer(), worldName);
+        deleteRecursively(folder);
+        File schem = new File(Bukkit.getWorldContainer(), worldName + ".schem");
+        if (schem.exists()) schem.delete();
+        getLogger().info("Deleted unsaved edit world: " + worldName);
+    }
+
+    /** Player quit listener: leaving a server in an unsaved edit world persists its pending deletion. */
+    private static class EditorListener implements org.bukkit.event.Listener {
+        private final EditorAddon plugin;
+        EditorListener(EditorAddon p) { this.plugin = p; }
+
+        @org.bukkit.event.EventHandler(priority = org.bukkit.event.EventPriority.MONITOR)
+        public void onQuit(org.bukkit.event.player.PlayerQuitEvent e) {
+            String worldName = e.getPlayer().getWorld().getName();
+            if (worldName.startsWith("edit-") && !plugin.savedThisSession.contains(worldName)) {
+                plugin.schedulePendingDeletion(worldName, e.getPlayer().getUniqueId());
+            }
+        }
     }
 
     // ──────────────────────────────────────────────────────────────────────
     // Command executors
     // ──────────────────────────────────────────────────────────────────────
 
-    /** /editor subcommands: create, preview, edit, save, linkdropbox, leave */
+    /** /editor subcommands: create, preview, edit, save, linkdropbox, leave, discard */
     private static class MapCommandExecutor implements CommandExecutor {
         private final EditorAddon plugin;
         MapCommandExecutor(EditorAddon p) { plugin = p; }
@@ -126,7 +247,7 @@ public final class EditorAddon extends JavaPlugin {
                 return true;
             }
             if (args.length == 0) {
-                player.sendMessage(Component.text("Usage: /editor <create|preview|edit|save|linkdropbox|leave>", NamedTextColor.YELLOW));
+                player.sendMessage(Component.text("Usage: /editor <create|preview|edit|save|linkdropbox|leave|discard>", NamedTextColor.YELLOW));
                 return true;
             }
             switch (args[0].toLowerCase()) {
@@ -136,7 +257,8 @@ public final class EditorAddon extends JavaPlugin {
                 case "save"        -> plugin.handleSave(player, args);
                 case "linkdropbox" -> plugin.handleLinkDropbox(player, args);
                 case "leave"       -> plugin.handleLeave(player);
-                default            -> player.sendMessage(Component.text("Unknown: /editor create|preview|edit|save|linkdropbox|leave", NamedTextColor.RED));
+                case "discard"     -> plugin.handleDiscard(player);
+                default            -> player.sendMessage(Component.text("Unknown: /editor create|preview|edit|save|linkdropbox|leave|discard", NamedTextColor.RED));
             }
             return true;
         }
@@ -144,7 +266,7 @@ public final class EditorAddon extends JavaPlugin {
 
     /** Tab completion for /editor */
     private static class MapCommandTabCompleter implements TabCompleter {
-        private final List<String> SUBCOMMANDS = List.of("create", "preview", "edit", "save", "linkdropbox", "leave");
+        private final List<String> SUBCOMMANDS = List.of("create", "preview", "edit", "save", "linkdropbox", "leave", "discard");
         private final List<String> CREATE_NAMES = List.of(); // filled dynamically in handleCreate
 
         @Override
@@ -215,11 +337,24 @@ public final class EditorAddon extends JavaPlugin {
         String name = args[1].replaceAll("[^a-zA-Z0-9_-]", "");
         String worldName = "edit-" + player.getName() + "-" + name;
 
-        // Create isolated void world (pure Bukkit, no Multiverse needed)
-        if (Bukkit.getWorld(worldName) != null) {
-            player.sendMessage(Component.text("World already exists: " + worldName, NamedTextColor.YELLOW));
-            teleportToWorld(player, worldName);
+        // Create isolated void world (pure Bukkit, no Multiverse needed).
+        // Any existing folder (stale non-void terrain from before, or a leftover unsaved world)
+        // is wiped first so the world is ALWAYS recreated as a fresh void world.
+        World existing = Bukkit.getWorld(worldName);
+        if (existing != null && !existing.getPlayers().isEmpty()) {
+            player.sendMessage(Component.text("Other players are in this world right now: " + worldName, NamedTextColor.YELLOW));
             return;
+        }
+        File worldFolder = new File(Bukkit.getWorldContainer(), worldName);
+        if (existing != null || worldFolder.exists()) {
+            player.sendMessage(Component.text("Recreating " + worldName + " as a fresh void world...", NamedTextColor.GRAY));
+            if (existing != null) Bukkit.unloadWorld(existing, false);
+            deleteRecursively(worldFolder);
+            File schem = new File(Bukkit.getWorldContainer(), worldName + ".schem");
+            if (schem.exists()) schem.delete();
+            pendingWorldOwners.remove(worldName);
+            pendingDeleteAt.remove(worldName);
+            savePendingDeletes();
         }
         World world = createEditWorld(worldName);
         if (world == null) {
@@ -274,18 +409,26 @@ public final class EditorAddon extends JavaPlugin {
                 String uploadResult = uploadToDropbox(token, worldName);
                 if (uploadResult.startsWith("error:")) {
                     player.sendMessage(Component.text(uploadResult, NamedTextColor.RED));
+                    // Save failed - keep it on the 5-minute unsaved-deletion timer so space isn't wasted
+                    UUID owner = player.getUniqueId();
+                    if (Bukkit.getPlayer(owner) != null) schedulePendingDeletion(worldName, owner);
                 } else {
                     player.sendMessage(Component.text("Saved to your Dropbox: " + uploadResult, NamedTextColor.GREEN));
                     player.sendMessage(Component.text("Share this link on Discord", NamedTextColor.AQUA));
+                    savedThisSession.add(worldName);
+                    pendingWorldOwners.remove(worldName);
+                    pendingDeleteAt.remove(worldName);
+                    savePendingDeletes();
                 }
             } catch (Exception e) {
                 player.sendMessage(Component.text("Dropbox upload failed: " + e.getMessage(), NamedTextColor.RED));
             }
-            // Revoke perms and keep world cached 12h then delete (lightweight cache, not permanent)
+            // Clean up the local edit world now that the schematic is uploaded (play cache lives in IcedSpear's cache/)
             if (Bukkit.getWorld(worldName) != null && Bukkit.getWorld(worldName).getPlayers().isEmpty()) {
                 Bukkit.unloadWorld(worldName, false);
                 File worldFolder = new File(Bukkit.getWorldContainer(), worldName);
                 deleteRecursively(worldFolder);
+                savedThisSession.remove(worldName); // local copy is gone; next /editor create rebuilds a fresh void world
             }
         }, 5 * 60 * 20L); // 5 minutes after dispatch for FAWE commands to complete
     }
@@ -346,7 +489,12 @@ public final class EditorAddon extends JavaPlugin {
             int y = world.getMinHeight() + 64;
             org.bukkit.Location spawnLoc = new org.bukkit.Location(world, 0.5, y, 0.5);
             world.setSpawnLocation(spawnLoc);
+            // One stone block to build from - every other block in the world is AIR (void)
             world.getBlockAt(0, y - 1, 0).setType(org.bukkit.Material.STONE);
+            // Force-save so the void generator + stone block persist to disk
+            Bukkit.getScheduler().runTaskLater(this, () -> {
+                try { world.save(); } catch (Exception ignored) {}
+            }, 20L);
         }
         return world;
     }
@@ -364,12 +512,35 @@ public final class EditorAddon extends JavaPlugin {
         }
         // Teleport to lobby (or spawn)
         player.teleport(Bukkit.getWorlds().get(0).getSpawnLocation());
-        player.sendMessage(Component.text("Left edit world: " + worldName, NamedTextColor.YELLOW));
         // Revoke perms
         org.bukkit.permissions.PermissionAttachment attachment = playerAttachments.remove(player.getUniqueId());
         if (attachment != null) {
             player.removeAttachment(attachment);
         }
+        if (savedThisSession.contains(worldName)) {
+            player.sendMessage(Component.text("Left saved edit world: " + worldName, NamedTextColor.YELLOW));
+            return;
+        }
+        // Unsaved: prompt to save, otherwise the world is deleted 5 minutes from now with recurring warnings
+        schedulePendingDeletion(worldName, player.getUniqueId());
+        player.sendMessage(Component.text("Left edit world: " + worldName + " - it has NOT been saved and will be deleted in 5 minutes unless you keep it.", NamedTextColor.RED));
+        player.sendMessage(Component.text("To keep it: re-enter and /editor save <name>. To delete now: /editor discard.", NamedTextColor.YELLOW));
+    }
+
+    /** /editor discard - immediately delete the current unsaved edit world. */
+    private void handleDiscard(Player player) {
+        String worldName = player.getWorld().getName();
+        if (!worldName.startsWith("edit-")) {
+            player.sendMessage(Component.text("You are not in an edit world", NamedTextColor.RED));
+            return;
+        }
+        player.teleport(Bukkit.getWorlds().get(0).getSpawnLocation());
+        org.bukkit.permissions.PermissionAttachment attachment = playerAttachments.remove(player.getUniqueId());
+        if (attachment != null) {
+            player.removeAttachment(attachment);
+        }
+        forceDeleteEditWorld(worldName);
+        player.sendMessage(Component.text("Discarded edit world: " + worldName, NamedTextColor.YELLOW));
     }
 
     private void grantEditPerms(Player player) {

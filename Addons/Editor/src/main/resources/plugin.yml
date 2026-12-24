@@ -11,8 +11,8 @@ folia-supported: false
 
 commands:
   editor:
-    description: Map editor commands (create, preview, edit, save, linkdropbox, leave)
-    usage: /editor <create|preview|edit|save|linkdropbox|leave> [args]
+    description: Map editor commands (create, preview, edit, save, linkdropbox, leave, discard)
+    usage: /editor <create|preview|edit|save|linkdropbox|leave|discard> [args]
     permission: icedspear.map
     aliases: [mapedit, editormode, preview]
 
