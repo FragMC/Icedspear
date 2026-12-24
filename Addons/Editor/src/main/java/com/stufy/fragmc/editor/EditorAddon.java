@@ -40,7 +40,7 @@ import java.util.UUID;
 public final class EditorAddon extends JavaPlugin {
 
     private final Map<UUID, String> dropboxTokens = new HashMap<>();
-    private final Map<UUID, org.bukkit.plugin.PluginAttachment> playerAttachments = new HashMap<>();
+    private final Map<UUID, org.bukkit.permissions.PermissionAttachment> playerAttachments = new HashMap<>();
     private File dropboxDir;
 
     @Override
@@ -62,7 +62,7 @@ public final class EditorAddon extends JavaPlugin {
         }
         // Register command executors with tab completion
         MapCommandExecutor mapExec = new MapCommandExecutor(this);
-        MapCommandTabCompleter mapTab = new MapCommandTabCompleter(this);
+        MapCommandTabCompleter mapTab = new MapCommandTabCompleter();
         getCommand("map").setExecutor(mapExec);
         getCommand("map").setTabCompleter(mapTab);
         MapEditCommandExecutor editExec = new MapEditCommandExecutor(this);
@@ -381,15 +381,15 @@ public final class EditorAddon extends JavaPlugin {
         player.teleport(Bukkit.getWorlds().get(0).getSpawnLocation());
         player.sendMessage(Component.text("Left edit world: " + worldName, NamedTextColor.YELLOW));
         // Revoke perms
-        org.bukkit.plugin.PluginAttachment attachment = playerAttachments.remove(player.getUniqueId());
+        org.bukkit.permissions.PermissionAttachment attachment = playerAttachments.remove(player.getUniqueId());
         if (attachment != null) {
-            attachment.remove();
+            player.removeAttachment(attachment);
         }
     }
 
     private void grantEditPerms(Player player) {
         // Lightweight per-world perms via Attachment (no OP, no LuckPerms needed)
-        org.bukkit.plugin.PluginAttachment attachment = player.addAttachment(this);
+        org.bukkit.permissions.PermissionAttachment attachment = player.addAttachment(this);
         String[] perms = {"fawe.selection.*", "fawe.clipboard.*", "fawe.history.*", "worldedit.navigation.*", "icedspear.map.create"};
         for (String perm : perms) {
             attachment.setPermission(perm, true);
